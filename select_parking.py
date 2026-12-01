@@ -1,13 +1,24 @@
 import cv2
 import json
 import os
+import time
 
 
 # =========================================
 # SETTINGS
 # =========================================
 
-VIDEO_PATH = os.getenv("PARKFINDER_CAMERA_URL", "http://172.20.78.67:8080/video")
+CAMERA_SOURCE_VALUE = os.getenv(
+    "PARKFINDER_CAMERA_SOURCE",
+    os.getenv("PARKFINDER_CAMERA_URL", "0"),
+).strip()
+
+# OpenCV expects a numeric device index for a USB/webcam, not the string "0".
+CAMERA_SOURCE = (
+    int(CAMERA_SOURCE_VALUE)
+    if CAMERA_SOURCE_VALUE.isdigit()
+    else CAMERA_SOURCE_VALUE
+)
 
 FRAME_TIME_MS = 0
 # 0 = first frame
@@ -16,6 +27,10 @@ FRAME_TIME_MS = 0
 
 DISPLAY_WIDTH = 1280
 DISPLAY_HEIGHT = 720
+
+CAMERA_WIDTH = int(os.getenv("PARKFINDER_CAMERA_WIDTH", "2560"))
+CAMERA_HEIGHT = int(os.getenv("PARKFINDER_CAMERA_HEIGHT", "1440"))
+CAMERA_FPS = int(os.getenv("PARKFINDER_CAMERA_FPS", "30"))
 
 
 # =========================================
@@ -59,29 +74,73 @@ def mouse_callback(event, x, y, flags, param):
 # OPEN VIDEO
 # =========================================
 
-cap = cv2.VideoCapture(
-    VIDEO_PATH
-)
+if isinstance(CAMERA_SOURCE, int) and os.name == "nt":
+    cap = cv2.VideoCapture(CAMERA_SOURCE, cv2.CAP_DSHOW)
+else:
+    cap = cv2.VideoCapture(CAMERA_SOURCE)
+
+if isinstance(CAMERA_SOURCE, int):
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+    cap.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
 
 if not cap.isOpened():
 
     print(
-        f"ERROR: Could not open {VIDEO_PATH}"
+        f"ERROR: Could not open camera source {CAMERA_SOURCE_VALUE}"
     )
 
     exit()
 
 
 # =========================================
-# SELECT FRAME FROM VIDEO
+# SELECT FRAME FROM VIDEO OR CAMERA
 # =========================================
 
-cap.set(
-    cv2.CAP_PROP_POS_MSEC,
-    FRAME_TIME_MS
-)
+if isinstance(CAMERA_SOURCE, int):
+    # USB cameras often return a black first frame while auto-exposure starts.
+    # Warm up the camera and retain the brightest valid frame seen.
+    print("Warming up the 2k camera for 3 seconds...")
+    deadline = time.monotonic() + 3.0
+    attempts = 0
+    successful_frames = 0
+    best_brightness = -1.0
+    frame = None
 
-success, frame = cap.read()
+    while (
+        attempts < 90
+        and (
+            time.monotonic() < deadline
+            or successful_frames < 10
+        )
+    ):
+        attempts += 1
+        current_success, current_frame = cap.read()
+
+        if not current_success or current_frame is None:
+            continue
+
+        successful_frames += 1
+        brightness = sum(cv2.mean(current_frame)[:3]) / 3.0
+
+        if brightness > best_brightness:
+            best_brightness = brightness
+            frame = current_frame.copy()
+
+    success = frame is not None
+
+    if success:
+        print(
+            f"Camera ready: captured {successful_frames} warm-up frames "
+            f"(brightness {best_brightness:.1f})."
+        )
+else:
+    cap.set(
+        cv2.CAP_PROP_POS_MSEC,
+        FRAME_TIME_MS
+    )
+    success, frame = cap.read()
 
 cap.release()
 

@@ -9,6 +9,7 @@ import numpy as np
 import requests
 from ultralytics import YOLO
 
+from appwrite_sync import AsyncSlotUpdateSender
 from parking_logic import (
     OccupancyTracker,
     VehicleDetection,
@@ -42,6 +43,13 @@ DISPLAY_HEIGHT = 720
 DEFAULT_CONFIDENCE = 0.20
 DEFAULT_IMAGE_SIZE = 640
 NMS_IOU_THRESHOLD = 0.50
+
+# Native capture settings for the local 2k USB camera. Frames are resized to
+# DISPLAY_WIDTH x DISPLAY_HEIGHT before inference so the parking coordinates
+# and processing cost remain unchanged.
+DEFAULT_CAMERA_WIDTH = 2560
+DEFAULT_CAMERA_HEIGHT = 1440
+DEFAULT_CAMERA_FPS = 30
 
 # Occupancy smoothing
 OCCUPANCY_WINDOW = 12
@@ -134,6 +142,35 @@ def resolve_source(value):
     return value
 
 
+def camera_setting(name, default):
+    """Read a positive integer camera setting from the local environment."""
+    raw_value = os.getenv(name, str(default)).strip()
+
+    try:
+        value = int(raw_value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a positive integer") from exc
+
+    if value <= 0:
+        raise RuntimeError(f"{name} must be a positive integer")
+
+    return value
+
+
+def configure_local_camera(cap):
+    """Request the native 2k MJPEG mode supported by the USB camera."""
+    width = camera_setting("PARKFINDER_CAMERA_WIDTH", DEFAULT_CAMERA_WIDTH)
+    height = camera_setting("PARKFINDER_CAMERA_HEIGHT", DEFAULT_CAMERA_HEIGHT)
+    fps = camera_setting("PARKFINDER_CAMERA_FPS", DEFAULT_CAMERA_FPS)
+
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+    cap.set(cv2.CAP_PROP_FPS, fps)
+
+    return width, height, fps
+
+
 def load_parking_spaces():
     spaces_path = (
         PROJECT_DIR
@@ -158,26 +195,6 @@ def load_parking_spaces():
         )
 
     return spaces
-
-
-def send_slot_updates(slots):
-    """Send changed parking-slot states to the ParkFinder Appwrite API."""
-    api_base = os.environ["PARKFINDER_API_URL"].rstrip("/")
-    api_key = os.environ["PARKFINDER_AI_API_KEY"]
-    facility_id = int(os.environ["PARKFINDER_FACILITY_ID"])
-
-    response = requests.post(
-        f"{api_base}/ingest/slot-status",
-        headers={"X-API-Key": api_key},
-        json={
-            "facility_id": facility_id,
-            "camera_status": "online",
-            "slots": slots,
-        },
-        timeout=30,
-    )
-    response.raise_for_status()
-    return response.json()
 
 
 def resolve_appwrite_slot_map(api_base, facility_id, parking_spaces):
@@ -784,8 +801,7 @@ def run(args):
             parking_spaces,
         )
 
-    last_sent_status = {}
-    last_send_attempt = 0.0
+    last_queued_status = {}
 
     model_path = resolve_project_path(
         args.model
@@ -816,14 +832,40 @@ def run(args):
         args.source
     )
 
-    cap = cv2.VideoCapture(
-        source
-    )
+    if isinstance(source, int):
+        if os.name == "nt":
+            cap = cv2.VideoCapture(
+                source,
+                cv2.CAP_DSHOW,
+            )
+        else:
+            cap = cv2.VideoCapture(
+                source
+            )
+
+        requested_camera_mode = configure_local_camera(cap)
+    else:
+        cap = cv2.VideoCapture(
+            source
+        )
+        requested_camera_mode = None
 
     if not cap.isOpened():
         raise RuntimeError(
             f"Could not open source: "
             f"{args.source}"
+        )
+
+    if requested_camera_mode:
+        actual_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        actual_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        actual_fps = cap.get(cv2.CAP_PROP_FPS)
+        requested_width, requested_height, requested_fps = requested_camera_mode
+        print(
+            "Local camera "
+            f"{source}: requested {requested_width}x{requested_height} "
+            f"@ {requested_fps} FPS; opened {actual_width}x{actual_height} "
+            f"@ {actual_fps:g} FPS."
         )
 
     source_fps = cap.get(
@@ -834,6 +876,14 @@ def run(args):
         args.output,
         source_fps
     )
+
+    slot_sender = None
+    if not args.offline:
+        slot_sender = AsyncSlotUpdateSender(
+            os.environ["PARKFINDER_API_URL"],
+            os.environ["PARKFINDER_AI_API_KEY"],
+            facility_id,
+        )
 
     frame_count = 0
 
@@ -948,24 +998,12 @@ def run(args):
                     "confidence": confidence_by_space.get(name, 0.0),
                 }
                 for name, occupied in current_status.items()
-                if last_sent_status.get(name) != occupied
+                if last_queued_status.get(name) != occupied
             ]
 
-            now = time.monotonic()
-            if changed_slots and now - last_send_attempt >= 5.0:
-                last_send_attempt = now
-                try:
-                    result = send_slot_updates(changed_slots)
-                    last_sent_status = current_status.copy()
-                    print(
-                        "Appwrite updated "
-                        f"{result.get('updated_slots', 0)} slot(s)."
-                    )
-                except requests.RequestException as exc:
-                    print(
-                        "Appwrite update failed: "
-                        f"{type(exc).__name__}"
-                    )
+            if changed_slots:
+                slot_sender.submit(changed_slots)
+                last_queued_status = current_status.copy()
 
             frame_count += 1
 
@@ -1032,6 +1070,9 @@ def run(args):
                 break
 
     finally:
+
+        if slot_sender is not None:
+            slot_sender.close()
 
         cap.release()
 
